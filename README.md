@@ -17,7 +17,8 @@ no image is shared between devices. On each `vkQueuePresentKHR` the layer:
    letters as the camera turns), searching mostly where it found some lately,
 6. fills spare swapchain images with frames interpolated along that motion, taking background
    that a moving object uncovers from the frame where it shows,
-7. presents those, then the game's frame. FIFO paces them.
+7. presents those, then the game's frame. FIFO paces them; where FIFO doesn't hold frames back
+   (through gamescope's WSI layer), the layer spaces them a refresh apart itself (`space`).
 
 Where the motion is lost, because the camera turns faster than the search reaches (about 160
 pixels per frame at 3440x1440), a generated frame shows the nearer real frame again: in the
@@ -186,6 +187,7 @@ real ones and those generated between, to `<dir>` at the 300th present (or at
 | `flow_scale` | `0.5` | Resolution of the motion estimate as a fraction of the frame, 0.1 to 1. |
 | `fifo` | `true` | Force FIFO presentation, also for games that pick a present mode per frame (DXVK, vkd3d-proton). Read when the swapchain is created. |
 | `preserve_images` | `false` | Add no extra swapchain images. Read when the swapchain is created. |
+| `space` | `auto` | `on`: each present after the first waits one refresh after the one before it, for presentation that doesn't hold frames back. `auto` turns it on with `fifo` through gamescope's WSI layer (`ENABLE_GAMESCOPE_WSI=1`), where a real frame and the generated ones before it would otherwise reach the compositor together and only one would be shown. Read when the swapchain is created. |
 | `stats` | `false` | Log GPU time per stage every 2 seconds. |
 | `latency` | `normal` | `low` holds the game until its previous frame is on screen (below). |
 | `dump` | unset | Directory to save the next generated frames to, for debugging. |

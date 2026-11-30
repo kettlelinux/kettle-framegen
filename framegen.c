@@ -79,6 +79,7 @@ struct config {
     bool flow;             // false: plain blend without motion ("mode = blend")
     bool fifo;             // force FIFO presentation (read at swapchain creation)
     bool preserve_images;  // no extra swapchain images (read at swapchain creation)
+    int space;             // -1 auto, 0 off, 1 on: the layer spaces its presents a refresh apart (see space_wait())
     bool stats;            // log GPU time every 2 s
     bool low_latency;      // "latency = low": hold the game until its previous frame is shown
     char dump[512];        // save the next generated frames here ("dump = <dir>", see dump())
@@ -117,6 +118,8 @@ static void config_set(struct config *c, const char *k, const char *v)
         c->fifo = parse_bool(v);
     else if (!strcmp(k, "preserve_images"))
         c->preserve_images = parse_bool(v);
+    else if (!strcmp(k, "space"))
+        c->space = !strcasecmp(v, "auto") ? -1 : parse_bool(v) ? 1 : 0;
     else if (!strcmp(k, "latency"))
         c->low_latency = !strcasecmp(v, "low");
     else if (!strcmp(k, "stats"))
@@ -148,7 +151,7 @@ static char *trim(char *s)
 // Defaults, then the per-game file (`key = value` lines), then KETTLE_FG_<KEY> variables.
 static void config_load(void)
 {
-    struct config c = { .multiplier = 2, .flow_scale = 0.5f, .flow = true, .fifo = true };
+    struct config c = { .multiplier = 2, .flow_scale = 0.5f, .flow = true, .fifo = true, .space = -1 };
     FILE *f = fopen(cfg_path, "r");
     if (f) {
         char line[1024];  // a dump path takes up to 511
@@ -174,7 +177,7 @@ static void config_load(void)
         }
         fclose(f);
     }
-    static const char *const keys[] = { "multiplier", "refresh", "min_fps", "flow_scale", "mode", "fifo", "preserve_images", "stats", "latency" };
+    static const char *const keys[] = { "multiplier", "refresh", "min_fps", "flow_scale", "mode", "fifo", "preserve_images", "space", "stats", "latency" };
     for (size_t i = 0; i < sizeof(keys) / sizeof(*keys); i++) {
         char env[64];
         snprintf(env, sizeof(env), "KETTLE_FG_%s", keys[i]);
@@ -502,6 +505,10 @@ struct swapchain {
     bool wait2;             // the game created it for VK_KHR_present_wait2 (see present_game())
     float timing_hz;        // ...which it last told, 0 until it does
     double timing_at;       // when to ask again
+    bool space;             // the layer spaces its presents a refresh apart (see space_wait())
+    double space_last;      // when its last present went out
+    double space_slept;     // stats: time spent spacing, and the presents it was spread over
+    uint32_t space_n;
 };
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1744,6 +1751,10 @@ static void stats(struct swapchain *sc, int slot, int multiplier, bool low)
                 low ? "" : " (latency = low would hold the game there)");
         if (low && sc->lat_n)
             say("latency = low: waited %.2f ms per present", 1000.0 * sc->lat_wait / sc->lat_n);
+        if (sc->space_n)
+            say("space: waited %.2f ms per present", 1000.0 * sc->space_slept / sc->space_n);
+        sc->space_slept = 0;
+        sc->space_n = 0;
         sc->lat_n = sc->lat_behind = 0;
         sc->lat_wait = 0;
         sc->stat_t = t;
@@ -1893,6 +1904,43 @@ static void waited(struct swapchain *sc, double since)
     uint64_t ns = (uint64_t)((now_s() - since) * 1e9);
     __atomic_fetch_add(&sc->pace.waited_ns, ns, __ATOMIC_RELAXED);
     __atomic_fetch_add(&sc->floor.waited_ns, ns, __ATOMIC_RELAXED);
+}
+
+// Whether gamescope's WSI layer is on in this process: the loader enables it with
+// ENABLE_GAMESCOPE_WSI=1 (gamescope sets that) unless DISABLE_GAMESCOPE_WSI=1
+static bool gamescope_wsi(void)
+{
+    const char *on = getenv("ENABLE_GAMESCOPE_WSI"), *off = getenv("DISABLE_GAMESCOPE_WSI");
+    return on && !strcmp(on, "1") && !(off && !strcmp(off, "1"));
+}
+
+// space: FIFO paces the frames only where the present queue holds them back. Through gamescope's
+// WSI layer it doesn't: a real frame and the generated ones before it reach the compositor
+// together and the display shows one of them, so the work on the others is lost and the game
+// isn't held at refresh / multiplier either. There each present after the first waits until one
+// refresh after the one before it, at the display's rate from VK_EXT_present_timing (else
+// `refresh`, else 60 Hz). The wait counts as waiting for the display, as FIFO's would, for pace()
+// and below_min_fps(). A present that is already late goes out at once and the count starts
+// again from it.
+static void space_wait(struct swapchain *sc, float cfg_refresh)
+{
+    if (!sc->space)
+        return;
+    double t = now_s();
+    float hz = display_refresh(sc, t);
+    if (!(hz > 20.0f))
+        hz = cfg_refresh > 20.0f ? cfg_refresh : 60.0f;
+    double period = 1.0 / hz;
+    double target = sc->space_last + period;
+    if (target > t && target - t < 2 * period) {
+        double ns = (target - t) * 1e9;
+        nanosleep(&(struct timespec){ (time_t)(ns / 1e9), (long)fmod(ns, 1e9) }, NULL);
+        sc->space_slept += now_s() - t;
+        waited(sc, t);
+    }
+    sc->space_n++;
+    double now = now_s();
+    sc->space_last = target <= now + 0.0005 && target > now - period ? target : now;
 }
 
 static VkResult present(struct swapchain *sc, VkQueue queue, const VkPresentInfoKHR *pi)
@@ -2362,6 +2410,7 @@ static VkResult present_frames(VkQueue queue, const VkPresentInfoKHR *pi, struct
         burst_capture(sc, queue);
 
     for (uint32_t k = 0; k < ngen; k++) {
+        space_wait(sc, c.refresh);
         present_image(sc, queue, acq[k], sc->present_sems[acq[k]]);
         if (rec)
             sc->rec->frames[rec_at + k].t = now_s() - sc->rec->t0;
@@ -2369,7 +2418,11 @@ static VkResult present_frames(VkQueue queue, const VkPresentInfoKHR *pi, struct
     VkPresentInfoKHR real = *pi;
     real.waitSemaphoreCount = 1;
     real.pWaitSemaphores = &sc->present_sems[idx];
+    if (ngen)
+        space_wait(sc, c.refresh);
     r = present_game(sc, queue, &real, c.low_latency);
+    if (!ngen && sc->space)
+        sc->space_last = now_s();
     if (rec)
         sc->rec->frames[rec_at + ngen].t = now_s() - sc->rec->t0;
 
@@ -2540,6 +2593,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL CreateSwapchainKHR(VkDevice device, const 
         sc->bgr = bgr;
         sc->fifo = c.fifo;
         sc->timing = timing;
+        sc->space = c.space > 0 || (c.space < 0 && c.fifo && gamescope_wsi());
 #ifdef VK_KHR_present_wait2
         sc->wait2 = (ci->flags & VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR) && d->WaitForPresent2KHR;
 #endif
@@ -2557,9 +2611,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL CreateSwapchainKHR(VkDevice device, const 
         sc->next = swapchains;
         swapchains = sc;
         pthread_mutex_unlock(&lock);
-        say("swapchain %ux%u format %d, %u images (%u extra), present mode %d%s", ci->imageExtent.width,
+        say("swapchain %ux%u format %d, %u images (%u extra), present mode %d%s%s", ci->imageExtent.width,
             ci->imageExtent.height, ci->imageFormat, sc->nimages, extra, ci2.presentMode,
-            modes ? " (the game's choice of modes per present taken away)" : "");
+            modes ? " (the game's choice of modes per present taken away)" : "",
+            sc->space ? ", presents spaced a refresh apart (space)" : "");
     } else if (sc) {
         free(sc->images);
         free(sc->present_sems);
