@@ -188,6 +188,7 @@ real ones and those generated between, to `<dir>` at the 300th present (or at
 | `fifo` | `true` | Force FIFO presentation, also for games that pick a present mode per frame (DXVK, vkd3d-proton). Read when the swapchain is created. |
 | `preserve_images` | `false` | Add no extra swapchain images. Read when the swapchain is created. |
 | `space` | `auto` | `on`: each present after the first waits one refresh after the one before it, for presentation that doesn't hold frames back. `auto` turns it on with `fifo` through gamescope's WSI layer (`ENABLE_GAMESCOPE_WSI=1`), where a real frame and the generated ones before it would otherwise reach the compositor together and only one would be shown. Read when the swapchain is created. |
+| `smooth` | `false` | With `space`: wait until the GPU has drawn a present's frames before showing the first, and keep the presents to an even refresh grid, so generated frames don't reach the compositor late (12/21 ms apart instead of 16.7 in Skyrim at 1080p with the camera turning). Costs power where the GPU is short of time (there 5.5 W vs 4.4 under Auto TDP). |
 | `stats` | `false` | Log GPU time per stage every 2 seconds. |
 | `latency` | `normal` | `low` holds the game until its previous frame is on screen (below). |
 | `dump` | unset | Directory to save the next generated frames to, for debugging. |

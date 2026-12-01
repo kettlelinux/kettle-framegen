@@ -286,23 +286,23 @@ void main()
         // the figure's), so the nearest four can all be the figure's and the background there
         // has no vector of its own: interpolated with the figure's, it shows both frames at
         // once (a ghosted strip along a sword as the camera turns, as wide as its motion).
-        // Where nothing fits, the blocks one and two beyond the nearest on each side are tried
-        // too: a few percent of the pixels (in Skyrim 4-8%, along figures and in foliage), but
+        // Where nothing fits, the blocks one beyond the nearest on each side are tried too: a few percent of the pixels (in Skyrim 4-8%, along figures and in foliage), but
         // scattered, so many more pay for them (a GPU runs pixels in groups). Each is checked on
         // this pixel alone, and only the best of them in full: in Skyrim that costs a fifth
-        // more GPU time here, where testing all eight in full cost two thirds more.
+        // more GPU time here, where testing them all in full cost two thirds more. Blocks two
+        // beyond as well cost 0.5 ms more at 1080p in Skyrim's camera orbit (6.7 ms in all, the
+        // GPU at 525 MHz) for no visible difference (truth tests within 0.02 dB).
         // The vectors are all fetched before any sample along them, so the GPU waits for them
-        // once rather than eight times in turn.
+        // once rather than four times in turn.
         cand[6] = cand[0];
         if (best > POOR) {
-            vec2 far[8];
-            for (int k = 0; k < 8; k++) {
-                int r = k / 4 + 1, j = k % 4;  // one block further off, then two
-                ivec2 o = ivec2(j == 0 ? -r : j == 1 ? r + 1 : 0, j == 2 ? -r : j == 3 ? r + 1 : 0);
+            vec2 far[4];
+            for (int k = 0; k < 4; k++) {
+                ivec2 o = ivec2(k == 0 ? -1 : k == 1 ? 2 : 0, k == 2 ? -1 : k == 3 ? 2 : 0);
                 far[k] = texelFetch(mv, clamp(i + o, ivec2(0), last), 0).xy * pc.mv_to_px;
             }
             mediump float quick = 1e4;
-            for (int k = 0; k < 8; k++) {
+            for (int k = 0; k < 4; k++) {
                 vec2 qa = q - pc.t * far[k], qb = q + (1.0 - pc.t) * far[k];
                 mediump float e = inside(qa) && inside(qb)
                     ? diff(textureLod(prev_img, qa * rcp, 0.0), textureLod(cur_img, qb * rcp, 0.0)) : 1e4;

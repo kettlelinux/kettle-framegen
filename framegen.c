@@ -80,6 +80,7 @@ struct config {
     bool fifo;             // force FIFO presentation (read at swapchain creation)
     bool preserve_images;  // no extra swapchain images (read at swapchain creation)
     int space;             // -1 auto, 0 off, 1 on: the layer spaces its presents a refresh apart (see space_wait())
+    bool smooth;           // spaced presents wait for the GPU and keep to a refresh grid (see present_frames())
     bool stats;            // log GPU time every 2 s
     bool low_latency;      // "latency = low": hold the game until its previous frame is shown
     char dump[512];        // save the next generated frames here ("dump = <dir>", see dump())
@@ -120,6 +121,8 @@ static void config_set(struct config *c, const char *k, const char *v)
         c->preserve_images = parse_bool(v);
     else if (!strcmp(k, "space"))
         c->space = !strcasecmp(v, "auto") ? -1 : parse_bool(v) ? 1 : 0;
+    else if (!strcmp(k, "smooth"))
+        c->smooth = parse_bool(v);
     else if (!strcmp(k, "latency"))
         c->low_latency = !strcasecmp(v, "low");
     else if (!strcmp(k, "stats"))
@@ -177,7 +180,7 @@ static void config_load(void)
         }
         fclose(f);
     }
-    static const char *const keys[] = { "multiplier", "refresh", "min_fps", "flow_scale", "mode", "fifo", "preserve_images", "space", "stats", "latency" };
+    static const char *const keys[] = { "multiplier", "refresh", "min_fps", "flow_scale", "mode", "fifo", "preserve_images", "space", "smooth", "stats", "latency" };
     for (size_t i = 0; i < sizeof(keys) / sizeof(*keys); i++) {
         char env[64];
         snprintf(env, sizeof(env), "KETTLE_FG_%s", keys[i]);
@@ -506,7 +509,8 @@ struct swapchain {
     float timing_hz;        // ...which it last told, 0 until it does
     double timing_at;       // when to ask again
     bool space;             // the layer spaces its presents a refresh apart (see space_wait())
-    double space_last;      // when its last present went out
+    double space_last;      // when its last present was due (the refresh grid it keeps to)
+    double space_out;       // when that present's call returned (it can block)
     double space_slept;     // stats: time spent spacing, and the presents it was spread over
     uint32_t space_n;
 };
@@ -1921,8 +1925,10 @@ static bool gamescope_wsi(void)
 // refresh after the one before it, at the display's rate from VK_EXT_present_timing (else
 // `refresh`, else 60 Hz). The wait counts as waiting for the display, as FIFO's would, for pace()
 // and below_min_fps(). A present that is already late goes out at once and the count starts
-// again from it.
-static void space_wait(struct swapchain *sc, float cfg_refresh)
+// again from it. With `smooth` the presents keep to a grid a refresh apart instead: one that is
+// late goes out at once and the next ones catch up, and only a whole refresh behind does the
+// grid start again.
+static void space_wait(struct swapchain *sc, float cfg_refresh, bool smooth)
 {
     if (!sc->space)
         return;
@@ -1931,7 +1937,9 @@ static void space_wait(struct swapchain *sc, float cfg_refresh)
     if (!(hz > 20.0f))
         hz = cfg_refresh > 20.0f ? cfg_refresh : 60.0f;
     double period = 1.0 / hz;
-    double target = sc->space_last + period;
+    // The grid, but never sooner than 3/4 of a refresh after the last present came back from
+    // a call that blocked: it was shown late, and the next one closes the gap from there.
+    double grid = sc->space_last + period, target = smooth ? fmax(grid, sc->space_out + 0.75 * period) : grid;
     if (target > t && target - t < 2 * period) {
         double ns = (target - t) * 1e9;
         nanosleep(&(struct timespec){ (time_t)(ns / 1e9), (long)fmod(ns, 1e9) }, NULL);
@@ -1940,7 +1948,10 @@ static void space_wait(struct swapchain *sc, float cfg_refresh)
     }
     sc->space_n++;
     double now = now_s();
-    sc->space_last = target <= now + 0.0005 && target > now - period ? target : now;
+    if (smooth)
+        sc->space_last = grid > now - period ? fmin(grid, now) : now;
+    else
+        sc->space_last = target <= now + 0.0005 && target > now - period ? target : now;
 }
 
 static VkResult present(struct swapchain *sc, VkQueue queue, const VkPresentInfoKHR *pi)
@@ -2409,9 +2420,27 @@ static VkResult present_frames(VkQueue queue, const VkPresentInfoKHR *pi, struct
     if (sc->burst.n)
         burst_capture(sc, queue);
 
+    // smooth: spaced presents reach gamescope when the GPU has drawn them, not when they are made. All
+    // of this present's frames come from the one submit above (the end of the game's frame and
+    // the layer's work, 10 ms of it in Skyrim at 1080p with the camera turning), so they wait
+    // for it first: else the generated frame arrived 8 ms late and the real one right after it.
+    // A spaced present can also block (gamescope's WSI layer held a generated frame ~10 ms):
+    // space_wait() then keeps the next one 3/4 of a refresh from when it came back. Counting a
+    // whole refresh from there let every late present push the rest back, so the game ran under
+    // 30 fps. Even so it costs power where the GPU is short of time: the wait loses the overlap
+    // of the layer's work with the game's next frame, and a frame late on an even beat is a
+    // hitch to Auto TDP, so it keeps a higher GPU clock (Skyrim at 1080p, camera turning:
+    // 5.5 W, even; without, 4.4 W with frames 12/21 ms apart). Hence a choice, off by default.
+    if (ngen && sc->space && c.smooth) {
+        double t = now_s();
+        d->WaitForFences(dev, 1, &f->fence, VK_TRUE, UINT64_MAX);
+        waited(sc, t);
+    }
     for (uint32_t k = 0; k < ngen; k++) {
-        space_wait(sc, c.refresh);
+        space_wait(sc, c.refresh, c.smooth);
         present_image(sc, queue, acq[k], sc->present_sems[acq[k]]);
+        if (sc->space)
+            sc->space_out = now_s();
         if (rec)
             sc->rec->frames[rec_at + k].t = now_s() - sc->rec->t0;
     }
@@ -2419,10 +2448,10 @@ static VkResult present_frames(VkQueue queue, const VkPresentInfoKHR *pi, struct
     real.waitSemaphoreCount = 1;
     real.pWaitSemaphores = &sc->present_sems[idx];
     if (ngen)
-        space_wait(sc, c.refresh);
+        space_wait(sc, c.refresh, c.smooth);
     r = present_game(sc, queue, &real, c.low_latency);
-    if (!ngen && sc->space)
-        sc->space_last = now_s();
+    if (sc->space)
+        sc->space_out = ngen ? now_s() : (sc->space_last = now_s());
     if (rec)
         sc->rec->frames[rec_at + ngen].t = now_s() - sc->rec->t0;
 
